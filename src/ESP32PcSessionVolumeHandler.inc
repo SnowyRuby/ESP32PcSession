@@ -105,6 +105,7 @@ void handleVolumes(JsonDocument &q) {
     d["baudPending"] = pendingSerialBaud != 0;
     d["binaryTransfer"] = 2;
     d["downloadBatch"] = 1;
+    d["makeZip"] = 1;
     d["binaryMaxPayload"] = FAST_MAX_PAYLOAD;
     d["binaryMaxWindow"] = FAST_MAX_WINDOW;
     JsonArray rates = d["baudRates"].to<JsonArray>();
@@ -113,6 +114,169 @@ void handleVolumes(JsonDocument &q) {
     return;
   }
 
+  if (cmd == "ZIP_START") {
+    if (!requireSession(id, cmd)) return;
+    const String operationId = q["operationId"] | "";
+    const String destination = q["destination"] | "";
+    const String compression = q["compression"] | "";
+    const int level = q["level"] | 6;
+    JsonArrayConst inputSources = q["sources"].as<JsonArrayConst>();
+    if (operationId.length() < 1 || operationId.length() > 64 || !validPath(destination) ||
+        isVolumeRoot(destination) || (destination.length() < 4 || !destination.substring(destination.length() - 4).equalsIgnoreCase(".zip")) ||
+        (compression != "store" && compression != "deflate") ||
+        level < 0 || level > 9 || inputSources.isNull() || inputSources.size() == 0 ||
+        inputSources.size() > 16) {
+      reply(id, cmd, false, nullptr, "Invalid ZIP request.");
+      return;
+    }
+
+    bool active = false;
+    portENTER_CRITICAL(&zipProgressMux);
+    active = zipWorkerRunning;
+    portEXIT_CRITICAL(&zipProgressMux);
+    if (zipOperationId == operationId) {
+      bool same = zipDestination == destination && zipCompress == (compression == "deflate") &&
+                  zipCompressionLevel == level && zipSourcePaths.size() == inputSources.size();
+      size_t index = 0;
+      for (JsonObjectConst item : inputSources) {
+        const String sourcePath = item["path"] | "";
+        const String entryName = item["entry"] | "";
+        if (index >= zipSourcePaths.size() || zipSourcePaths[index] != sourcePath ||
+            zipEntryNames[index] != entryName) same = false;
+        ++index;
+      }
+      if (!same) {
+        reply(id, cmd, false, nullptr, "The ZIP operation ID was already used with different contents.");
+        return;
+      }
+      StaticJsonDocument<192> result;
+      portENTER_CRITICAL(&zipProgressMux);
+      result["state"] = zipStateName(zipState);
+      result["bytesDone"] = zipBytesDone;
+      result["totalBytes"] = zipTotalBytes;
+      result["entriesDone"] = zipEntriesDone;
+      result["totalEntries"] = zipTotalEntries;
+      portEXIT_CRITICAL(&zipProgressMux);
+      result["operationId"] = operationId;
+      reply(id, cmd, true, &result);
+      return;
+    }
+    if (active) {
+      reply(id, cmd, false, nullptr, "Another ZIP operation is active.");
+      return;
+    }
+
+    zipOperationId = operationId;
+    zipDestination = destination;
+    zipLastError = "";
+    zipSourcePaths.clear();
+        zipLocalSourcePaths.clear();
+    zipEntryNames.clear();
+    zipSources.clear();
+    zipSourcePaths.reserve(inputSources.size());
+    zipLocalSourcePaths.reserve(inputSources.size());
+    zipEntryNames.reserve(inputSources.size());
+    for (JsonObjectConst item : inputSources) {
+      const String sourcePath = item["path"] | "";
+      const String entryName = item["entry"] | "";
+      if (!validPath(sourcePath) || isVolumeRoot(sourcePath) || volumeForPath(sourcePath) != volumeForPath(destination) || entryName.length() == 0 ||
+          entryName.startsWith("/") || entryName.indexOf('\\') >= 0 ||
+          entryName.indexOf(':') >= 0 || entryName.indexOf("..") >= 0) {
+        zipSourcePaths.clear();
+        zipLocalSourcePaths.clear();
+        zipEntryNames.clear();
+        reply(id, cmd, false, nullptr, "A ZIP source path or entry name is invalid.");
+        return;
+      }
+      zipSourcePaths.push_back(sourcePath);
+      zipLocalSourcePaths.push_back(filesystemPath(sourcePath));
+      zipEntryNames.push_back(entryName);
+    }
+    zipSources.reserve(zipSourcePaths.size());
+    for (size_t i = 0; i < zipSourcePaths.size(); ++i) {
+      zipSources.push_back({zipLocalSourcePaths[i].c_str(), zipEntryNames[i].c_str()});
+    }
+    zipCompress = compression == "deflate";
+    zipCompressionLevel = level;
+    portENTER_CRITICAL(&zipProgressMux);
+    zipCancelRequested = false;
+    zipBytesDone = 0;
+    zipTotalBytes = 0;
+    zipEntriesDone = 0;
+    zipTotalEntries = 0;
+    zipState = PC_ZIP_RUNNING;
+    zipWorkerRunning = true;
+    zipErrorBuffer[0] = '\0';
+    portEXIT_CRITICAL(&zipProgressMux);
+
+    const BaseType_t created = xTaskCreatePinnedToCore(zipWorkerTask, "SFM ZIP", 24 * 1024,
+                                                       nullptr, 1, nullptr, tskNO_AFFINITY);
+    if (created != pdPASS) {
+      portENTER_CRITICAL(&zipProgressMux);
+      zipWorkerRunning = false;
+      zipState = PC_ZIP_FAILED;
+      strlcpy(zipErrorBuffer, "Could not start the ZIP worker task.", sizeof(zipErrorBuffer));
+      portEXIT_CRITICAL(&zipProgressMux);
+      reply(id, cmd, false, nullptr, zipErrorBuffer);
+      return;
+    }
+    StaticJsonDocument<96> result;
+    result["operationId"] = operationId;
+    result["state"] = "running";
+    reply(id, cmd, true, &result);
+    return;
+  }
+
+  if (cmd == "ZIP_STATUS") {
+    if (!requireSession(id, cmd)) return;
+    const String operationId = q["operationId"] | "";
+    StaticJsonDocument<224> result;
+    if (operationId != zipOperationId || operationId.length() == 0) {
+      result["state"] = "not_found";
+      result["bytesDone"] = 0;
+      result["totalBytes"] = 0;
+      result["entriesDone"] = 0;
+      result["totalEntries"] = 0;
+      result["error"] = "";
+    } else {
+      portENTER_CRITICAL(&zipProgressMux);
+      result["state"] = zipStateName(zipState);
+      result["bytesDone"] = zipBytesDone;
+      result["totalBytes"] = zipTotalBytes;
+      result["entriesDone"] = zipEntriesDone;
+      result["totalEntries"] = zipTotalEntries;
+      result["error"] = zipErrorBuffer;
+      portEXIT_CRITICAL(&zipProgressMux);
+    }
+    result["operationId"] = operationId;
+    reply(id, cmd, true, &result);
+    return;
+  }
+
+  if (cmd == "ZIP_CANCEL") {
+    if (!requireSession(id, cmd)) return;
+    const String operationId = q["operationId"] | "";
+    StaticJsonDocument<96> result;
+    if (operationId != zipOperationId || operationId.length() == 0) {
+      result["state"] = "not_found";
+    } else {
+      portENTER_CRITICAL(&zipProgressMux);
+      if (zipState == PC_ZIP_RUNNING) {
+        zipCancelRequested = true;
+        zipState = PC_ZIP_CANCELLING;
+      }
+      result["state"] = zipStateName(zipState);
+      portEXIT_CRITICAL(&zipProgressMux);
+    }
+    result["operationId"] = operationId;
+    reply(id, cmd, true, &result);
+    return;
+  }
+
+  if (zipIsActive()) {
+    reply(id, cmd, false, nullptr, "The ESP32 is busy creating a ZIP file.");
+    return;
+  }
   if (cmd == "SET_BAUD") {
     const uint32_t baud = q["baud"] | 0;
     if (!isSupportedBaud(baud)) {

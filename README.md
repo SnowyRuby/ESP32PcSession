@@ -4,9 +4,17 @@
 
 An Arduino library that runs the ESP32 side of the serial file manager. It serves SD and LittleFS folder listings and file transfers over the board's USB-to-UART COM port. The PC uses its companion Windows app; no Wi-Fi or USB mass-storage mode is involved.
 
+## Version 1.1.0: on-device ZIP creation
+
+The serial server advertises `makeZip: 1` in HELLO. A compatible client uses `ZIP_START`, `ZIP_STATUS`, and `ZIP_CANCEL` to create ZIP copies on SD or LittleFS. Store and DEFLATE compression are handled by ESP32StorageLibrary 1.1.0 or newer. A worker performs the ZIP operation while the serial loop continues handling status and cancellation. Source files remain intact.
+
+During ZIP creation, unrelated serial file commands and session end/suspend requests are rejected. Sketches must also avoid direct filesystem mutations while an operation is active; `isTransferActive()` includes ZIP work. Keep polling the server so cancellation and status remain responsive. Cancellation is cooperative, and a completed ZIP is reported as completed even if a cancel request arrives after commit.
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes. Older releases remain available from [GitHub Releases](https://github.com/SnowyRuby/ESP32PcSession/releases) and the Arduino Library Manager version selector after indexing.
+
 ## Dependency
 
-Install [**ESP32StorageLibrary 0.8.0 or newer**](https://github.com/SnowyRuby/ESP32StorageLibrary) first. ESP32PcSession uses its `copyPath()`, `renamePath()`, and `movePath()` helpers along with `StorageLibrary.beginStorage()`, `beginHostSession()`, `writeWithFallback()`, and `endHostSession()`. It also requires ArduinoJson 7 and the ESP32 Arduino core 3.x. HELLO includes the compiled `pcSessionVersion` and `storageLibraryVersion` strings; older firmware may omit them, so clients should treat missing values as unknown.
+Install [**ESP32StorageLibrary 1.1.0 or newer**](https://github.com/SnowyRuby/ESP32StorageLibrary) first. ESP32PcSession uses its `copyPath()`, `renamePath()`, and `movePath()` helpers along with `StorageLibrary.beginStorage()`, `beginHostSession()`, `writeWithFallback()`, and `endHostSession()`. It also requires ArduinoJson 7 and the ESP32 Arduino core 3.x. HELLO includes the compiled `pcSessionVersion` and `storageLibraryVersion` strings; older firmware may omit them, so clients should treat missing values as unknown.
 
 ## Example
 
@@ -37,11 +45,9 @@ While the PC owns the transfer session, send new ESP32 records through `StorageL
 
 Transfers use staged files, CRC checks, and resumable upload metadata so interrupted transfers can continue safely. The library also supports ZIP batch downloads and extraction, streamed download preparation, and modified-time updates. A persistent `/.pc-tmp/transfer-hold` marker coordinates active transfers with StorageLibrary's queue replay gate.
 
-## Sensor-save pause and resume
+## Sensor notifications
 
-The library exposes `notifySensorDataPending()` and `notifySensorDataSaved()` for applications that must pause PC access before writing sensor data to SD. Call `notifySensorDataPending()` when the sketch has sensor records waiting to be committed. The companion app receives `SENSOR_DATA_PENDING`, ends the SD file session, and keeps the COM port open. After the application confirms that the waiting records are saved, call `notifySensorDataSaved()`. The app receives `SENSOR_DATA_SAVED` and begins a new file session automatically.
-
-These methods only send protocol notifications. The sketch remains responsible for detecting pending sensor data, coordinating its storage task, and calling the saved notification only after the write is complete. The methods do nothing unless a PC session is active and a pending notification has been sent.
+`notifySensorDataPending()` and `notifySensorDataSaved()` send protocol notifications to the companion client. The sketch remains responsible for coordinating its storage task, queuing records safely, and reporting completion only after records are saved. Client behavior depends on its version; these notifications do not themselves cancel or pause a ZIP worker.
 
 ## Hardware and wiring
 

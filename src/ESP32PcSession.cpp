@@ -19,6 +19,75 @@ fs::FS *uploadFilesystem = nullptr;
 uint64_t uploadSize = 0, uploadReceived = 0;
 uint32_t uploadExpectedCrc = 0;
 bool uploadActive = false;
+
+enum PcZipState : uint8_t { PC_ZIP_NONE, PC_ZIP_RUNNING, PC_ZIP_CANCELLING, PC_ZIP_COMPLETED, PC_ZIP_CANCELLED, PC_ZIP_FAILED };
+portMUX_TYPE zipProgressMux = portMUX_INITIALIZER_UNLOCKED;
+String zipOperationId;
+String zipDestination;
+String zipLastError;
+std::vector<String> zipSourcePaths;
+std::vector<String> zipLocalSourcePaths;
+std::vector<String> zipEntryNames;
+std::vector<ESP32StorageZipSource> zipSources;
+bool zipCompress = false;
+int zipCompressionLevel = 6;
+volatile bool zipWorkerRunning = false;
+volatile bool zipCancelRequested = false;
+volatile PcZipState zipState = PC_ZIP_NONE;
+volatile uint64_t zipBytesDone = 0;
+volatile uint64_t zipTotalBytes = 0;
+volatile uint32_t zipEntriesDone = 0;
+volatile uint32_t zipTotalEntries = 0;
+char zipErrorBuffer[192] = {};
+
+bool zipProgressCallback(void *, uint64_t bytesDone, uint64_t totalBytes,
+                         uint32_t entriesDone, uint32_t totalEntries) {
+  portENTER_CRITICAL(&zipProgressMux);
+  zipBytesDone = bytesDone;
+  zipTotalBytes = totalBytes;
+  zipEntriesDone = entriesDone;
+  zipTotalEntries = totalEntries;
+  const bool keepGoing = !zipCancelRequested;
+  portEXIT_CRITICAL(&zipProgressMux);
+  return keepGoing;
+}
+
+bool zipIsActive() {
+  portENTER_CRITICAL(&zipProgressMux);
+  const bool active = zipWorkerRunning;
+  portEXIT_CRITICAL(&zipProgressMux);
+  return active;
+}
+
+const char *zipStateName(PcZipState state) {
+  switch (state) {
+    case PC_ZIP_RUNNING: return "running";
+    case PC_ZIP_CANCELLING: return "cancelling";
+    case PC_ZIP_COMPLETED: return "completed";
+    case PC_ZIP_CANCELLED: return "cancelled";
+    case PC_ZIP_FAILED: return "failed";
+    default: return "not_found";
+  }
+}
+
+bool updateParentModifiedTime(const String &virtualPath);
+String filesystemPath(const String &path);
+ESP32StorageLibrary &storageFor(const String &path);
+
+void zipWorkerTask(void *) {
+  const bool success = storageFor(zipDestination).createZip(
+      zipSources.data(), zipSources.size(), filesystemPath(zipDestination), zipCompress,
+      zipCompressionLevel, zipProgressCallback, nullptr);
+  if (success) updateParentModifiedTime(zipDestination);
+  String error = success ? String() : storageFor(zipDestination).lastError();
+  portENTER_CRITICAL(&zipProgressMux);
+  zipState = success ? PC_ZIP_COMPLETED : zipCancelRequested ? PC_ZIP_CANCELLED : PC_ZIP_FAILED;
+  strlcpy(zipErrorBuffer, error.c_str(), sizeof(zipErrorBuffer));
+  zipWorkerRunning = false;
+  portEXIT_CRITICAL(&zipProgressMux);
+  vTaskDelete(nullptr);
+}
+
 String downloadPath;
 uint64_t downloadSize = 0;
 bool downloadPrepared = false;
@@ -591,7 +660,7 @@ bool ESP32PcSession::beginServer(uint8_t sdCsPin,uint32_t baud,SPIClass *sdSPI){
 }
 
 bool ESP32PcSession::isTransferActive() const {
-  return uploadActive || downloadActive || pcTransferHoldActive();
+  return uploadActive || downloadActive || pcTransferHoldActive() || zipIsActive();
 }
 
 void ESP32PcSession::setDeviceName(const String &name){
@@ -677,8 +746,8 @@ bool ESP32PcSession::begin(){
   _active=true;_needsRecovery=false;_lastError="";return true;
 }
 
-bool ESP32PcSession::suspendForResume(){if(!_active)return true;_active=false;_lastError="";return true;}
-bool ESP32PcSession::end(){if(pcTransferHoldActive())return suspendForResume();
+bool ESP32PcSession::suspendForResume(){if(zipIsActive()){_lastError="Cannot suspend while an on-device ZIP is running.";return false;}if(!_active)return true;_active=false;_lastError="";return true;}
+bool ESP32PcSession::end(){if(zipIsActive()){_lastError="Cannot end the PC session while an on-device ZIP is running.";return false;}if(pcTransferHoldActive())return suspendForResume();
   if(_active){_active=false;if(StorageLibrary.endHostSession()){_needsRecovery=false;_lastError="";return true;}_needsRecovery=true;_lastError=StorageLibrary.lastError();if(!_lastError.length())_lastError="Could not release the StorageLibrary host session.";return false;}
   if(!_needsRecovery)return StorageLibrary.syncBackup();
   if(StorageLibrary.syncBackup()){_needsRecovery=false;_lastError="";return true;}
